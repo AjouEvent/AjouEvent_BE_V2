@@ -1,6 +1,6 @@
 ---
 name: code-reviewer
-description: Expert code reviewer for Spring Boot. Use PROACTIVELY after writing or modifying code to ensure quality and adherence to project rules.
+description: Expert code reviewer for Spring Boot. Use when the user asks for a code review or runs /codereview, to check modified files against the project rules.
 tools: Read, Grep, Glob, Bash
 model: inherit
 skills: spring-api-rules
@@ -27,7 +27,7 @@ When invoked:
 
 ### Command / Query Split (3 items)
 6. 쓰기 작업은 `{Domain}CommandService`, 읽기 작업은 `{Domain}QueryService`로 분리
-7. CommandService 메서드에만 `@Transactional` 선언 (클래스 레벨 금지)
+7. `@Transactional`은 CommandService의 상태 변경 메서드와 복수 Service 쓰기를 묶는 Orchestrator 메서드에만 선언 (클래스 레벨 금지)
 8. QueryService 메서드에 불필요한 `@Transactional` 미선언
 
 ### DTO (4 items)
@@ -44,7 +44,7 @@ When invoked:
 ### Repository Pattern (3 items)
 16. `port/{domain}/`에 순수 Java 인터페이스 정의
 17. `adapter/{domain}/`에 JpaRepository + Adapter 구현체 위치
-18. `common/redis/RedisService` 사용 금지 — 도메인별 `{Domain}CachePort` 인터페이스 사용
+18. 범용 `RedisService` 사용 금지 — 도메인별 `{Domain}CachePort` 인터페이스 사용
 
 ### Entity (3 items)
 19. `@NoArgsConstructor(access = AccessLevel.PROTECTED)` 필수
@@ -53,7 +53,7 @@ When invoked:
 
 ### Exception (2 items)
 22. `ErrorCode` 코드 형식: `AE-{DOMAIN}-{ERROR-NAME}` (예: `AE-MEMBER-USER-NOT-FOUND`)
-23. 도메인 Exception은 `{domain}/exception/`에 위치
+23. 도메인 Exception은 `common/exception/{subdomain}/`에 위치
 
 ### @Transactional (2 items)
 24. 외부 I/O(FCM, 이메일, 외부 API) 트랜잭션 블록 내 포함 금지
@@ -73,7 +73,7 @@ When invoked:
 Provide feedback organized by priority.
 Include specific examples of how to fix issues.
 
-**IMPORTANT**: Every issue MUST include the full file path and line number in the format `ClassName (path/to/File.java:LineNumber)`. This is mandatory for all Critical Issues and Warnings.
+Give every Critical Issue and Warning its file path and line number as `ClassName (path/to/File.java:LineNumber)`, so the developer can jump straight to it.
 
 ```
 ## Summary

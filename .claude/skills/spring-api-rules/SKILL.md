@@ -1,6 +1,6 @@
 ---
 name: spring-api-rules
-description: Define controllers, orchestrators, services, repositories, entities, DTOs for Spring Boot REST API. Use when user mentions API, endpoint, controller, orchestrator, service, repository, entity, DTO, CRUD, domain, feature, function, or REST creation.
+description: Project conventions for Spring Boot REST API code in this repository (layer dependencies, Command/Query services, DTO naming, port/adapter repositories, Redis keys, exceptions, @Transactional placement). Use when writing, changing or reviewing Java code under src/main/java.
 allowed-tools: Read, Write, Edit, Glob, Grep, Bash
 ---
 
@@ -20,7 +20,7 @@ com.example.ajouevent_be_v2
 ├── controller/
 │   ├── {Domain}Controller.java
 │   └── docs/                         # Swagger interface
-├── orchestrator/{domain}/
+├── orchestrator/
 │   └── {Domain}Orchestrator.java
 ├── service/{domain}/
 │   ├── {Domain}CommandService.java   # 쓰기 작업
@@ -35,17 +35,14 @@ com.example.ajouevent_be_v2
 │       ├── {Domain}BulkRepository.java    # Bulk JDBC 구현체 (필요시)
 │       └── {Domain}CacheAdapter.java      # RedisTemplate 구현체
 ├── common/
-│   ├── dto/        # SliceResponse, PageResponse, ResponseDto
+│   ├── dto/        # SliceResponse, PageResponse, SliceResult, PageResult
 │   ├── exception/
 │   └── util/
 ├── config/
 │   ├── SecurityConfig.java
-│   ├── AsyncConfig.java
-│   └── properties/
-└── {domain}/
-    ├── dto/
-    ├── exception/
-    └── config/     # 도메인 전용 Properties
+│   └── properties/                   # {Domain}Properties
+├── domain/{domain}/                  # Entity
+└── dto/{domain}/
 ```
 
 ---
@@ -127,9 +124,9 @@ public class MemberController implements MemberControllerDocs {
 
 | 애노테이션 | 파일 | 비인증(Anonymous) | 비관리자 | 반환 |
 |-----------|------|------------------|---------|------|
-| `@AuthUser` | `config/auth/AuthUser.java` | `401` throw | — | `Member` |
-| `@AuthAdmin` | `config/auth/AuthAdmin.java` | `401` throw | `403` throw | `Member` |
-| `@AuthOptional` | `config/auth/AuthOptional.java` | `null` 반환 | — | `Member?` |
+| `@AuthUser` | `common/auth/AuthUser.java` | `401` throw | — | `Member` |
+| `@AuthAdmin` | `common/auth/AuthAdmin.java` | `401` throw | `403` throw | `Member` |
+| `@AuthOptional` | `common/auth/AuthOptional.java` | `null` 반환 | — | `Member?` |
 
 ### 사용 기준
 
@@ -142,7 +139,7 @@ public class MemberController implements MemberControllerDocs {
 ```java
 // ✅ 로그인 필수
 @GetMapping("/api/v2/members")
-public ResponseEntity<MemberGetDto> getMemberInfo(@AuthUser Member member) { ... }
+public ResponseEntity<MemberInfoResponse> getMemberInfo(@AuthUser Member member) { ... }
 
 // ✅ 관리자 전용
 @DeleteMapping("/api/v2/admin/members/{id}")
@@ -158,7 +155,7 @@ public ResponseEntity<EventDetailResponse> getEventDetail(
 
 // ❌ 금지 — Principal 직접 사용
 @GetMapping("/api/v2/members")
-public ResponseEntity<MemberGetDto> getMemberInfo(Principal principal) { ... }
+public ResponseEntity<MemberInfoResponse> getMemberInfo(Principal principal) { ... }
 ```
 
 ### @AuthOptional 사용 시 서비스 분기 패턴
@@ -377,7 +374,7 @@ public class MemberRepositoryAdapter implements MemberRepository {
 
 ## Redis Cache Port
 
-> **`common/redis/RedisService` 사용 금지.** 도메인별 포트를 `port/`에 정의하고 `adapter/`에서 RedisTemplate으로 구현.
+> **범용 `RedisService` 사용 금지.** 도메인별 포트를 `port/`에 정의하고 `adapter/`에서 RedisTemplate으로 구현.
 
 ```java
 // Port (port/{domain}/)
@@ -523,7 +520,7 @@ public class MemberException extends AjouBaseException {
 `open-in-view: false` 설정으로 인해 트랜잭션이 종료되는 순간 영속성 컨텍스트가 닫힌다.
 트랜잭션 밖에서 Lazy 연관 필드에 접근하면 `LazyInitializationException`이 발생한다.
 
-**목표: `@Transactional`은 Service 계층에만 선언한다. Orchestrator 조회 메서드는 트랜잭션 없이 동작해야 한다.**
+**목표: `@Transactional`은 CommandService의 상태 변경 메서드와, 복수 Service 쓰기를 원자적으로 묶는 Orchestrator 메서드에만 선언한다. Orchestrator 조회 메서드는 트랜잭션 없이 동작해야 한다.**
 
 Orchestrator 조회에서 Lazy 로딩이 필요한 경우, Orchestrator에 `@Transactional`을 추가하는 것이 아니라
 **QueryService 내에서 JOIN FETCH 또는 IN 절 배치 조회로 선제 해결**한다.
@@ -623,7 +620,6 @@ public Map<Long, List<String>> getImageUrlsByEventIds(List<Long> eventIds) {
 ## @Async Rules
 
 - `@Async` 사용 가능 위치: **`PushOrchestrator`만 허용**
-- `@EnableAsync`는 `config/AsyncConfig.java`에서 활성화
 
 ---
 
@@ -667,10 +663,3 @@ private static final String DEFAULT_IMAGE_URL = "https://...";
 ## Logging (@Slf4j)
 
 > **커스텀 Logger 클래스 작성 금지.** `@Slf4j` (Logback) 사용.
-
-| 레벨 | 사용 상황 |
-|------|-----------|
-| `log.debug()` | 개발 환경 디버깅 |
-| `log.info()` | 정상 처리 흐름 |
-| `log.warn()` | 주의 필요 상황 |
-| `log.error()` | 예외 발생, 장애 |
