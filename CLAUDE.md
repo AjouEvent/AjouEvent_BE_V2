@@ -3,15 +3,15 @@
 This is a Spring Boot project for "AjouEvent" (https://ajouevent.com).
 It is a web application that provides customized push notifications for Ajou University announcements. Users can subscribe to specific categories (e.g., general, scholarship, department, dormitory) and keywords. Core features include subscription-based notification routing, event banners, weekly trending posts, bookmarking, and Google Calendar integration.
 
-## Important Note for AI Agent
+## Scope of changes
 
-As the AI Agent, you **must not** perform any actions or make any changes to the codebase that have not been explicitly instructed by the user. Adhere strictly to the user's commands and avoid proactive modifications or additions.
+Change only what the user's request covers. Do not add refactors, new files, dependency changes or config changes the request did not ask for: mention them as suggestions instead. Reading code and running the build or tests to complete the requested work need no separate instruction.
 
 ## General Rules
 
 - Before deleting files, always get developer approval.
-- Do not touch `git push`
-- Do not touch `git commit`
+- Run `git push` only when the user asks for it.
+- Run `git commit` only when the user asks for it.
 - **YAML**: Do **not** add quotes (`"` or `'`) around values. Write plain unquoted values (e.g., `url: jdbc:mysql://...` not `url: "jdbc:mysql://..."`). Spotless enforces `MINIMIZE_QUOTES: true` and `WRITE_DOC_START_MARKER: false`.
 - **JSON**: Use 2-space indentation and keep keys sorted alphabetically. Spotless enforces this via `gson().indentWithSpaces(2).sortByKeys()`.
 - **Java**: Remove unused imports, trim trailing whitespace, and end files with a newline. Spotless enforces this automatically.
