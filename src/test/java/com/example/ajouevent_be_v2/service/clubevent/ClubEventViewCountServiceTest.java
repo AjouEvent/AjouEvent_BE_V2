@@ -151,6 +151,38 @@ class ClubEventViewCountServiceTest {
     }
 
     @Test
+    void staleCommittedKeyIsDeletedBeforeNextFlushSoNewViewsReachDb() {
+        doThrow(new QueryTimeoutException("Redis command timed out"))
+            .doNothing()
+            .when(cachePort).deleteCommittedDeltas(anySet());
+        service.flushViewCountsToDatabase();
+
+        // 다음 실행: 삭제되지 않은 표식이 정리되고, 그사이 쌓인 조회수는 DB에 반영돼야 한다
+        when(cachePort.getViewCountDelta(EVENT_ID)).thenReturn(3L);
+        service.flushViewCountsToDatabase();
+
+        InOrder order = inOrder(cachePort, writeService);
+        order.verify(writeService).batchIncrementViews(Map.of(EVENT_ID, DELTA));
+        order.verify(cachePort, times(2)).deleteCommittedDeltas(Set.of(EVENT_ID));
+        order.verify(cachePort).getCommittedDelta(EVENT_ID);
+        order.verify(writeService).batchIncrementViews(Map.of(EVENT_ID, 3L));
+    }
+
+    @Test
+    void flushIsSkippedWhileStaleCommittedKeyCannotBeDeleted() {
+        doThrow(new QueryTimeoutException("Redis command timed out"))
+            .when(cachePort).deleteCommittedDeltas(anySet());
+        service.flushViewCountsToDatabase();
+
+        // 다음 실행: 표식이 남은 채로 진행하면 새 조회수가 DB 반영 없이 차감된다
+        when(cachePort.getCommittedDelta(EVENT_ID)).thenReturn(DELTA);
+        service.flushViewCountsToDatabase();
+
+        verify(cachePort, times(1)).subtractViewCountChunk(anyMap());
+        verify(writeService, times(1)).batchIncrementViews(any());
+    }
+
+    @Test
     void committedKeyReadFailureAbortsFlushBeforeDbWrite() {
         // 표식 조회 실패를 표식 없음으로 오인하면 이중 반영되므로, 예외가 전파돼 flush가 중단돼야 한다
         when(cachePort.getCommittedDelta(EVENT_ID))

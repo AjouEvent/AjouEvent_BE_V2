@@ -31,6 +31,9 @@ import org.springframework.stereotype.Service;
  * 같은 delta를 인스턴스 메모리({@code unsettledDeltas})에도 보관하고, Redis 키가 없을 때 이를 대신 사용한다.
  * 메모리 보관분은 앱이 재시작되면 사라진다.
  *
+ * <p>반대로 차감까지 끝났는데 committed 키 삭제만 실패하면, 남은 키 때문에 새 조회수가 DB 반영 없이 차감된다.
+ * 이런 ID는 {@code staleCommittedIds}에 보관했다가 다음 실행 시작 시 키부터 삭제하고, 삭제에 실패하면 flush를 건너뛴다.
+ *
  * <p>이 보장은 flush가 한 인스턴스에서만 실행된다는 전제에 기대고 있다.
  * 멀티 인스턴스나 블루그린 배포로 flush가 동시에 실행되면 깨진다(스케줄러 락 필요).
  * 같은 cron 작업은 자기 자신과 겹쳐 실행되지 않지만 실행 스레드는 바뀔 수 있으므로 ConcurrentHashMap을 쓴다.
@@ -48,7 +51,15 @@ public class ClubEventViewCountService {
     // DB에는 반영됐지만 Redis 차감이 끝나지 않은 delta (committed 키 저장 실패 대비)
     private final Map<Long, Long> unsettledDeltas = new ConcurrentHashMap<>();
 
+    // 차감까지 끝났지만 committed 키 삭제에 실패한 ID
+    private final Set<Long> staleCommittedIds = ConcurrentHashMap.newKeySet();
+
     public void flushViewCountsToDatabase() {
+        // 0. 이미 정산된 committed 키가 남아 있으면 먼저 삭제
+        if (!deleteStaleCommittedKeys()) {
+            return;
+        }
+
         // 1. 더티 셋에서 반영 대상 조회
         Set<Long> dirtyIds = clubEventCachePort.getDirtyEventIds();
 
@@ -120,6 +131,20 @@ public class ClubEventViewCountService {
         settle(freshMap);
     }
 
+    private boolean deleteStaleCommittedKeys() {
+        if (staleCommittedIds.isEmpty()) {
+            return true;
+        }
+        try {
+            clubEventCachePort.deleteCommittedDeltas(Set.copyOf(staleCommittedIds));
+        } catch (RuntimeException e) {
+            log.warn("정산이 끝난 committed 키 삭제 재시도 실패 — 이번 flush를 건너뜀", e);
+            return false;
+        }
+        staleCommittedIds.clear();
+        return true;
+    }
+
     // Redis committed 키를 우선하고, 없으면 메모리 보관분을 사용한다
     private Long findCommittedDelta(Long eventId) {
         Long committedDelta = clubEventCachePort.getCommittedDelta(eventId);
@@ -138,7 +163,8 @@ public class ClubEventViewCountService {
         try {
             clubEventCachePort.deleteCommittedDeltas(deltaMap.keySet());
         } catch (RuntimeException e) {
-            log.warn("committed 키 삭제 실패 — TTL 만료까지 남음", e);
+            staleCommittedIds.addAll(deltaMap.keySet());
+            log.warn("committed 키 삭제 실패 — 다음 실행 시작 시 다시 삭제", e);
         }
     }
 }
