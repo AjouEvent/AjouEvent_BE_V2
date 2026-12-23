@@ -36,9 +36,9 @@ tags: []
 
 ### POL-VIEW-05 DB 반영(flush)
 
-- 정책: 3분마다 Redis에 쌓인 조회수를 DB에 더합니다. DB 반영이 끝난 값은 committed 표식으로 남긴 뒤 Redis에서 뺍니다. DB 반영이 실패하면 Redis를 건드리지 않고 다음 주기에 다시 하고, 빼기가 실패하면 다음 주기에 빼기만 다시 합니다.
+- 정책: 3분마다 Redis에 쌓인 조회수를 DB에 더합니다. DB 반영이 끝난 값은 committed 표식으로 남긴 뒤 Redis에서 뺍니다. DB 반영이 실패하면 Redis를 건드리지 않고 다음 주기에 다시 하고, 빼기가 실패하면 다음 주기에 빼기만 다시 합니다. 빼기는 끝났는데 표식 삭제가 실패하면 다음 주기 시작 때 표식부터 지우고, 또 실패하면 그 주기를 건너뜁니다.
 - 값: cron 0 0/3 * * * *. 대상 = 변경 목록 ∪ SCAN ClubEvent:views:*(count 100) ∪ 메모리 미정산분. 100개씩 처리, UPDATE club_events SET view_count = view_count + ? WHERE event_id = ? 배치. committed 키 ClubEvent:committed:{eventId} TTL 600초. 남은 값이 0 이하면 카운터 삭제·변경 목록 제거.
-- 근거: scheduler/ViewCountScheduler.java:17-20, service/clubevent/ClubEventViewCountService.java:43-143, repository/adapter/clubevent/ClubEventJdbcRepositoryAdapter.java:13-22, RES/scripts/subtract_view_chunk.lua:8-17, repository/adapter/clubevent/ClubEventCacheAdapter.java:69
+- 근거: scheduler/ViewCountScheduler.java:17-20, service/clubevent/ClubEventViewCountService.java:46-169, repository/adapter/clubevent/ClubEventJdbcRepositoryAdapter.java:13-22, RES/scripts/subtract_view_chunk.lua:8-17, repository/adapter/clubevent/ClubEventCacheAdapter.java:69
 
 ### POL-VIEW-06 Redis 장애 시
 
