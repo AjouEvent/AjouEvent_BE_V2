@@ -1,4 +1,4 @@
-1. 대규모 푸시 발송 최적화(가상 스레드) &amp; Outbox 레코드 정리 논의
+# 대규모 푸시 발송 최적화(가상 스레드) & Outbox 레코드 정리 논의
 
 > 작성일: 2026-09-26
 > 대상 코드: `FcmOrchestrator`, `FcmPushService`, `FcmPushResultService`, `FcmConfig`, `FcmInitializer`,
@@ -10,6 +10,9 @@
 실측 절차는 [1-8. 실측 계획](#1-8-실측-계획-dryrun-기반)에 정리했습니다.
 
 ---
+
+> **읽기 전 안내:** §1-1~§1-11은 리팩토링 이전 코드(`e555852`)를 분석한 내용이며, 이 구간의 "현재"는 그 시점을 뜻합니다.
+> 지금 코드의 구조와 설정값은 `f93de54` (#112)로 병합된 [§1-12](#1-12-적용한-리팩토링-튜닝-값과-그-이유)를 기준으로 봅니다.
 
 ## 목차
 
@@ -489,7 +492,7 @@ FCM 쿼터가 초당 10,000건이므로 λ는 아무리 높여도 10,000건/초�
 
 ### 1-12. 적용한 리팩토링: 튜닝 값과 그 이유
 
-브랜치: `refactor/fcm-send-backpressure` (커밋하지 않음)
+반영 커밋: `f93de54` (#112), `main` 에 병합됨
 
 #### 풀 설정
 
@@ -579,7 +582,7 @@ DB 반영이 느려지면 허가 반납도 늦어져 발송 속도가 함께 줄
 
 1. **발송 선점:** 허가를 얻은 직후, 배치 토큰 행을 `SELECT ... FOR UPDATE` 로 잠그고 **현재 상태가 기대 상태인 토큰만** `IN_PROGRESS` 로 바꿉니다. 기대 상태는 초기 발송이면 `PENDING`, 재발송이면 `RETRY_PENDING` 입니다. 메시지와 콜백은 선점한 토큰으로만 만듭니다.
 2. **릴레이 보호:** `recoverStaleTokens` 도 상태를 바꾸기 전에 같은 방식으로 잠그고, **조회 시점의 상태가 그대로인 토큰만** 처리합니다.
-3. **교착 방지:** 양쪽 모두 PK 오름차순 단일 쿼리로 잠가 잠금 순서를 하나로 통일했습니다.
+3. **교착 방지:** 양쪽 모두 PK 오름차순으로 정렬한 뒤 500건 단위 쿼리로 잠가 잠금 순서를 하나로 통일했습니다.
 
 결과적으로 같은 토큰을 dispatch와 릴레이가 동시에 집더라도, 먼저 잠근 쪽만 선점에 성공하고 다른 쪽은 그 토큰을 건너뜁니다.
 
@@ -682,7 +685,7 @@ DB 반영이 느려지면 허가 반납도 늦어져 발송 속도가 함께 줄
 
 - 실제 FCM이 아닌 모의 RTT(고정 110ms)입니다. 실제 RTT의 분산, FCM 측 오류·쿼터는 반영되지 않습니다.
 - 로컬 단일 머신이며, 운영 환경(EC2 → FCM)의 RTT와 자원은 측정하지 않았습니다.
-- 측정 원본과 하네스: `scratchpad/lt/keep/` (`results.jsonl`, `lt.py`, `MockFcmTransport.java`)
+- 측정 원본과 하네스(`results.jsonl`, `lt.py`, `MockFcmTransport.java`)는 임시 디렉터리에서 사용했으며 저장소에 보관하지 않았습니다.
 
 ---
 
@@ -774,8 +777,8 @@ WHERE (pct.job_status = 'PENDING'       AND pct.request_time   <  :staleThreshol
 2. **LIMIT이 없음:** 평소에는 복구 대상이 수십 건이지만, **FCM 장애가 30분 이어지면 그동안 발송한 토큰 전체가
  `RETRY_PENDING` 이 되어 한 번에 로드**됩니다. 수십만 건의 엔티티를 `member`, `pushCluster` 까지 JOIN FETCH 하면
  힙 사용량과 영속성 컨텍스트 비용이 급증합니다. **누적 행 수보다 이쪽이 실제 위험입니다.**
-3. **트랜잭션 범위:** 조회된 토큰은 스케줄러가 클러스터별로 다시 배치 발송하는데, 이때 1장의 병목(동시성 32)과 겹치면
- 다음 5분 주기 전에 끝나지 않을 수 있습니다. ShedLock이 중복 실행은 막지만, 처리 지연은 누적됩니다.
+3. **트랜잭션 범위:** 조회된 토큰은 스케줄러가 클러스터별로 다시 배치 발송하는데, 재발송도 초기 발송과 같은 상한(전송 스레드 200개, 처리 중 배치 3개)을
+ 나눠 쓰므로 대상이 많으면 다음 5분 주기 전에 끝나지 않을 수 있습니다. ShedLock이 중복 실행은 막지만, 처리 지연은 누적됩니다.
 
 #### (3) 상태 전이 UPDATE — 쓰기 증폭
 
@@ -906,7 +909,7 @@ statement 기반 복제 시 비결정적 경고가 발생할 수 있습니다. P
 **소요 시간 추정**
 
 - InnoDB에서 보조 인덱스 5개를 가진 행의 삭제 속도는 소형 인스턴스 기준 초당 5,000\~20,000건 정도로 가정합니다.
-- 50만 건 초기 정리: 순수 삭제 25~~100초 + 청크 휴식(250청크 × 150ms ≈ 38초) → \*\*약 1~~2.5분\*\*
+- 50만 건 초기 정리: 순수 삭제 25\~100초 + 청크 휴식(250청크 × 150ms ≈ 38초) → **약 1\~2.5분**
 - 이후 일일 정리(중규모 9만 건/일): **약 10\~30초**
 
 **삭제 후 공간 회수**
@@ -978,6 +981,8 @@ ANALYZE TABLE push_cluster_tokens;
 
 ## 3. 부록: 확인한 근거 코드
 
+리팩토링으로 바뀐 항목은 이전(`e555852`)과 현재(`f93de54` 이후)의 위치를 나누어 적었습니다.
+
 
 | 주장                                                   | 근거 위치                                                             |
 | ---------------------------------------------------- | ----------------------------------------------------------------- |
@@ -985,15 +990,16 @@ ANALYZE TABLE push_cluster_tokens;
 | HTTP/2 비동기 클라이언트 호출 후 `responseFuture.get()` 블로킹     | firebase-admin 9.x `internal/ApacheHttp2Request.execute`          |
 | 커넥션 200/경로당 100, 스트림 100                             | firebase-admin 9.x `internal/ApacheHttp2Transport`                |
 | SDK 실행기 = `fcm-default` 풀                            | `FcmInitializer.afterPropertiesSet` 의 `ThreadManager.getExecutor` |
-| 풀 크기 (32/128/50,000, 8/32/500)                       | `src/main/resources/config/fcm.yaml`                              |
+| (이전) 풀 크기 32/128/50,000, 8/32/500 | `e555852` 의 `src/main/resources/config/fcm.yaml` |
+| (현재) 풀 크기 200/200/2,000, 4/4/100, dispatch 2/2/100, 처리 중 배치 3개 | `src/main/resources/config/fcm.yaml` |
 | HikariCP 최대 10                                       | `src/main/resources/config/db.yaml`                               |
-| 배치 400건 분할, 배치마다 IN\_PROGRESS 선반영                    | `FcmOrchestrator.sendToCluster`                                   |
-| 콜백에서 결과 반영, 실패 시 RETRY\_PENDING                      | `FcmOrchestrator.sendFcmBatch`, `FcmPushResultService`            |
+| (이전) 배치 400건 분할, 배치마다 IN\_PROGRESS 선반영 | `e555852` 의 `FcmOrchestrator.sendToCluster` |
+| (현재) 배치 400건 분할, 발송 허가를 얻은 뒤 토큰 선점 | `FcmOrchestrator.sendBatches`, `FcmPushResultService.claimForSending` |
+| (이전) 콜백에서 결과 반영, 실패 시 RETRY\_PENDING | `e555852` 의 `FcmOrchestrator.sendFcmBatch`, `FcmPushResultService` |
+| (현재) 콜백에서 결과 반영, 실패 시 RETRY\_PENDING | `FcmOrchestrator.initialCallback`, `FcmOrchestrator.retryCallback`, `FcmPushResultService` |
 | httpcore5 `BasicFuture` 가 `ReentrantLock` 사용 (피닝 없음) | httpcore5 5.3.6 바이트코드(`javap`)                                    |
 | 폴링 쿼리 OR 3분기, LIMIT 없음                               | `PushClusterTokenJpaRepositoryAdapter.findRecoverableTokens`      |
 | 폴링 주기·ShedLock·토글                                    | `PushPollingPublisherScheduler`, `application.yaml`               |
 | 테이블 스키마, FK                                          | `src/main/resources/schema.sql`                                   |
 | 인덱스 구성                                               | `src/main/resources/create-indexes.sql`                           |
 | stale 임계 10분, 최대 재시도 3회                              | `application.yaml` 의 `ajou.push`                                  |
-
-
