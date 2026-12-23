@@ -27,16 +27,21 @@ com.example.ajouevent_be_v2
 │   └── {Domain}QueryService.java     # 읽기 작업
 ├── repository/
 │   ├── port/{domain}/
-│   │   ├── {Domain}Repository.java   # 순수 Java 인터페이스
-│   │   └── {Domain}CachePort.java    # 캐시 포트 인터페이스
+│   │   ├── {Domain}RepositoryPort.java    # Service가 주입받는 클래스 (JPA/Bulk 어댑터에 위임)
+│   │   └── {Domain}CachePort.java         # 캐시 포트 인터페이스
 │   └── adapter/{domain}/
-│       ├── {Domain}JpaRepository.java     # JpaRepository 인터페이스
-│       ├── {Domain}RepositoryAdapter.java # Port 구현체 (JPA 위임)
-│       ├── {Domain}BulkRepository.java    # Bulk JDBC 구현체 (필요시)
-│       └── {Domain}CacheAdapter.java      # RedisTemplate 구현체
+│       ├── {Domain}JpaRepositoryAdapter.java  # JpaRepository 인터페이스
+│       ├── {Domain}BulkRepositoryAdapter.java # Bulk JDBC 구현체 (필요시)
+│       └── {Domain}CacheAdapter.java          # StringRedisTemplate 구현체
+├── scheduler/
+│   └── {Purpose}Scheduler.java       # @Scheduled 진입점
 ├── common/
+│   ├── auth/       # @AuthUser, @AuthAdmin, @AuthOptional, JWT 필터
+│   ├── discord/    # 디스코드 알림
 │   ├── dto/        # SliceResponse, PageResponse, SliceResult, PageResult
 │   ├── exception/
+│   ├── metrics/    # Micrometer 메트릭
+│   ├── trace/      # requestId MDC 필터, TaskDecorator
 │   └── util/
 ├── config/
 │   ├── SecurityConfig.java
@@ -57,7 +62,7 @@ Controller → Orchestrator → CommandService / QueryService → Repository
 |------|------|
 | Controller | Orchestrator만 호출 — Service 직접 호출 금지 |
 | Orchestrator | 같은 도메인 Command/QueryService 호출. 타 도메인은 Orchestrator 레벨에서만 주입 |
-| Orchestrator → Orchestrator | 금지 (예외: WebhookOrchestrator → PushOrchestrator `@Async` 직접 호출) |
+| Orchestrator → Orchestrator | 금지 (예외: WebhookOrchestrator → ClubEventOrchestrator / PushOrchestrator / FcmOrchestrator 동기 호출) |
 | Service → 타 도메인 Service | 금지 — 반드시 팀 회의 후 결정 |
 | Service → Repository | 같은 도메인만. cross-domain 접근 시 ⚠️ 주석 필수 |
 
@@ -258,7 +263,7 @@ public record NotificationDetailResponse(Long id, String title, String email) {
 ```java
 // QueryService — PageResult 반환
 public PageResult<Member> getMembers(Pageable pageable) {
-    Page<Member> page = memberRepository.findAll(pageable);
+    Page<Member> page = memberRepositoryPort.findAll(pageable);
     return new PageResult<>(page.getContent(), page.getNumber(),
         page.getTotalPages(), page.getTotalElements(), page.hasNext(), page.hasPrevious());
 }
@@ -285,7 +290,7 @@ public void register(RegisterRequest request) {
         .password(passwordEncoder.encode(request.password()))
         .name(request.name())
         .build();
-    memberRepository.save(member);
+    memberRepositoryPort.save(member);
 }
 
 // ❌ 금지
@@ -339,28 +344,23 @@ public class Member extends BaseEntity {
 ## Repository Pattern (Port / Adapter)
 
 ```java
-// Port — 순수 Java 인터페이스 (port/{domain}/)
-public interface MemberRepository {
-    Member save(Member member);
-    Optional<Member> findById(Long id);
-}
+// Adapter — JpaRepository 인터페이스 (adapter/{domain}/)
+public interface MemberJpaRepositoryAdapter extends JpaRepository<Member, Long> { }
 
-// JPA 인터페이스 (adapter/{domain}/)
-public interface MemberJpaRepository extends JpaRepository<Member, Long> { }
-
-// Adapter — Port 구현체, JPA 위임 (adapter/{domain}/)
+// Port — Service가 주입받는 클래스, 어댑터에 위임 (port/{domain}/)
 @Repository
 @RequiredArgsConstructor
-public class MemberRepositoryAdapter implements MemberRepository {
-    private final MemberJpaRepository memberJpaRepository;
+public class MemberRepositoryPort {
+    private final MemberJpaRepositoryAdapter memberJpaRepositoryAdapter;
 
-    @Override
-    public Member save(Member member) { return memberJpaRepository.save(member); }
+    public Member save(Member member) { return memberJpaRepositoryAdapter.save(member); }
 
-    @Override
-    public Optional<Member> findById(Long id) { return memberJpaRepository.findById(id); }
+    public Optional<Member> findById(Long id) { return memberJpaRepositoryAdapter.findById(id); }
 }
 ```
+
+- DB용 `{Domain}RepositoryPort`는 인터페이스가 아니라 **구체 클래스**이다. 인터페이스로 정의하는 포트는 `{Domain}CachePort`뿐이다.
+- Service는 `{Domain}RepositoryPort`만 주입받는다. `*JpaRepositoryAdapter`, `*BulkRepositoryAdapter`를 직접 주입받지 않는다.
 
 ---
 
@@ -374,35 +374,41 @@ public class MemberRepositoryAdapter implements MemberRepository {
 
 ## Redis Cache Port
 
-> **범용 `RedisService` 사용 금지.** 도메인별 포트를 `port/`에 정의하고 `adapter/`에서 RedisTemplate으로 구현.
+> **범용 `RedisService` 사용 금지.** 도메인별 포트를 `port/`에 정의하고 `adapter/`에서 `StringRedisTemplate`으로 구현.
 
 ```java
 // Port (port/{domain}/)
-public interface NoticeCachePort {
-    boolean isFirstIpRequest(String clientIp, Long eventId);
-    void writeClientRequest(String clientIp, Long eventId);
+public interface ClubEventCachePort {
+    Long getCommittedDelta(Long eventId);
+    void evictPopularEvents();
 }
 
 // Adapter (adapter/{domain}/)
-@Repository
+@Component
 @RequiredArgsConstructor
-public class NoticeCacheAdapter implements NoticeCachePort {
-    private final RedisTemplate<String, String> redisTemplate;
+public class ClubEventCacheAdapter implements ClubEventCachePort {
+    private static final String COMMITTED_PREFIX = "ClubEvent:committed:";
+    private static final String POPULAR_EVENTS_KEY = "ClubEvent:popular-events";
+
+    private final StringRedisTemplate stringRedisTemplate;
 
     @Override
-    public boolean isFirstIpRequest(String clientIp, Long eventId) {
-        String key = "ClubEvent:anon:" + eventId + ":" + clientIp;
-        return Boolean.TRUE.equals(
-            redisTemplate.opsForValue().setIfAbsent(key, "1", 1, TimeUnit.HOURS)
-        );
+    public Long getCommittedDelta(Long eventId) {
+        String value = stringRedisTemplate.opsForValue().get(COMMITTED_PREFIX + eventId);
+        return value != null ? Long.parseLong(value) : null;
+    }
+
+    @Override
+    public void evictPopularEvents() {
+        stringRedisTemplate.delete(POPULAR_EVENTS_KEY);
     }
 }
 
 // Service에서 포트 인터페이스만 주입
 @Service
 @RequiredArgsConstructor
-public class NoticeCommandService {
-    private final NoticeCachePort noticeCachePort;
+public class ClubEventViewCountService {
+    private final ClubEventCachePort clubEventCachePort;
 }
 ```
 
@@ -420,8 +426,9 @@ public class NoticeCommandService {
 
 ```
 ClubEvent:views:{eventId}
-ClubEvent:user:{eventId}:{email}
-ClubEvent:anon:{eventId}:{ip}:{userAgent}
+ClubEvent:dedup:{eventId}:u:{email}
+ClubEvent:dedup:{eventId}:a:{hash}      # hash = SHA-256(ip|userAgent) 앞 16자
+ClubEvent:committed:{eventId}
 ```
 
 ### 규칙
@@ -429,39 +436,39 @@ ClubEvent:anon:{eventId}:{ip}:{userAgent}
 **1. prefix 상수는 어댑터 클래스 상단에 모두 선언한다**
 
 ```java
-private static final String VIEW_KEY_PREFIX    = "ClubEvent:views:";
-private static final String USER_REQUEST_PREFIX = "ClubEvent:user:";
-private static final String ANON_REQUEST_PREFIX = "ClubEvent:anon:";
-private static final long   VIEW_COUNT_TTL_MINUTES  = 4L;
-private static final long   VIEW_DEDUP_TTL_SECONDS  = 86400L;
+private static final String VIEW_KEY_PREFIX = "ClubEvent:views:";
+private static final String DEDUP_PREFIX = "ClubEvent:dedup:";
+private static final long DEDUP_TTL_SECONDS = 86400L;
+private static final long VIEW_KEY_TTL_SECONDS = 604800L;
 ```
 
-**2. 키에서 entityId를 파싱하는 로직은 Port 메서드로 제공한다**
+**2. 키에서 entityId를 파싱하는 로직은 어댑터 안에 둔다**
 
 Service가 `split(":")[n]` 인덱스로 직접 파싱하면 키 형식이 바뀔 때 런타임에 버그가 발생한다.
-파싱 책임은 키를 정의한 어댑터가 갖고, Port 메서드로 노출한다.
+파싱 책임은 키를 정의한 어댑터가 갖고, Port 메서드는 키 문자열이 아니라 파싱된 ID를 반환한다.
 
 ```java
 // ❌ 금지 — Service가 키 구조를 직접 알면 안 됨
 Long eventId = Long.parseLong(key.split(":")[2]);
 
-// ✅ Port 메서드로 추상화
-Long eventId = noticeCachePort.extractEventIdFromViewKey(key);
+// ✅ Port 메서드가 파싱된 ID를 반환
+Set<Long> eventIds = clubEventCachePort.scanViewCountIds();
 
-// Adapter 구현 — prefix 상수로 파싱해 키 형식 변경에 자동 대응
-@Override
-public Long extractEventIdFromViewKey(String key) {
-    return Long.parseLong(key.substring(VIEW_KEY_PREFIX.length()));
-}
+// Adapter 내부 — prefix 상수로 파싱해 키 형식 변경에 자동 대응
+ids.add(Long.parseLong(key.substring(VIEW_KEY_PREFIX.length())));
 ```
 
-**3. SCAN은 스케줄러 flush 대상 키에만 허용한다**
+**3. SCAN은 스케줄러 flush 대상 조회와 패턴 단위 캐시 무효화에만 허용한다**
+
+현재 허용된 사용처는 `ClubEventCacheAdapter`의 `scanViewCountIds()`(flush 대상 조회)와 `evictTypeEvents()`(페이지·정렬·키워드 조합별 캐시 일괄 삭제)이다.
 
 단순 존재 여부 확인은 `hasKey`(O(1))를 사용한다. SCAN은 O(N)이므로 남용하면 Redis 성능에 영향을 준다.
 
 **4. 모든 Redis 키에는 반드시 TTL을 설정한다**
 
 TTL 없는 키는 Redis 메모리를 영구 점유한다. `setIfAbsent`, `set` 호출 시 항상 TTL 파라미터를 포함한다.
+
+예외: `ClubEvent:dirty`는 의도적으로 TTL을 두지 않는다. 만료되면 DB 반영 대상 목록이 사라지므로, 차감이 끝난 ID를 `SREM`으로 제거해 관리한다.
 
 ---
 
@@ -619,7 +626,8 @@ public Map<Long, List<String>> getImageUrlsByEventIds(List<Long> eventIds) {
 
 ## @Async Rules
 
-- `@Async` 사용 가능 위치: **`PushOrchestrator`만 허용**
+- `@Async` 사용 금지 — 이 프로젝트에는 `@EnableAsync` 설정이 없어 선언해도 비동기로 실행되지 않는다.
+- 비동기 처리는 용도별 전용 `ThreadPoolTaskExecutor` 빈을 `@Qualifier`로 주입받아 명시적으로 제출한다 (예: `FcmOrchestrator.dispatchClusters()` → `fcmDispatchExecutor`, 빈 정의는 `config/FcmConfig.java`).
 
 ---
 
